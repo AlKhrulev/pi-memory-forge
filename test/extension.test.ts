@@ -1,6 +1,6 @@
 // Drives the extension through a fake pi: every hook and command runs for real.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -56,20 +56,37 @@ test("session start creates the memory directory and injects an empty index", as
   assert.ok(section.endsWith("## MEMORY.md\n\n(empty)"));
 });
 
-test("the section stays identical across turns after a mid-session write; session_tree and session_compact reread", async () => {
+test("the next run sees both tool writes and external changes to the index", async () => {
   const h = harness();
   mkdirSync(h.dir, { recursive: true });
   writeFileSync(join(h.dir, "MEMORY.md"), "- [a](a.md) — first\n");
   await h.fire("session_start", { reason: "startup" });
   const first = await h.prompt();
   assert.ok(first.includes("- [a](a.md) — first"));
-  writeFileSync(join(h.dir, "MEMORY.md"), "- [a](a.md) — first\n- [b](b.md) — second\n");
   assert.equal(await h.prompt(), first);
-  await h.fire("session_tree", {});
+  await h.write(join(h.dir, "MEMORY.md"), "- [a](a.md) — first\n- [b](b.md) — second\n");
   assert.ok((await h.prompt()).includes("second"));
   writeFileSync(join(h.dir, "MEMORY.md"), "- [c](c.md) — third\n");
-  await h.fire("session_compact", {});
   assert.ok((await h.prompt()).includes("third"));
+  rmSync(join(h.dir, "MEMORY.md"));
+  assert.ok((await h.prompt()).endsWith("(empty)"));
+});
+
+test("an unreadable index drops the stale section, warns once, and can recover", async () => {
+  const h = harness();
+  await h.fire("session_start");
+  const file = join(h.dir, "MEMORY.md");
+  writeFileSync(file, "old entry");
+  assert.match(await h.prompt(), /old entry/);
+  rmSync(file);
+  mkdirSync(file);
+  assert.equal(await h.prompt(), undefined);
+  assert.equal(await h.prompt(), undefined);
+  assert.equal(h.notes.length, 1);
+  assert.match(h.notes[0], /cannot read.*MEMORY\.md/);
+  rmSync(file, { recursive: true });
+  writeFileSync(file, "new entry");
+  assert.match(await h.prompt(), /new entry/);
 });
 
 test("a write leaving MEMORY.md over the limit gets a warning; under the limit or another file does not", async () => {
@@ -116,8 +133,47 @@ test("/memory lists memories and Disable writes the project file, effective next
   h.ctx.ui.select = async (t: string, o: string[]) => ((title = t), o[2]);
   await h.commands.memory.handler("", h.ctx);
   assert.match(title, /- tabs \[feedback\] — uses tabs/);
+  assert.match(title, /Not indexed: a\.md/);
   assert.deepEqual(JSON.parse(readFileSync(join(h.cwd, ".pi", "pi-memory-forge.json"), "utf8")), { enabled: false });
   assert.equal(await h.prompt(), undefined);
+});
+
+test("/memory toggles interactive notifications for successful memory tool calls", async () => {
+  const h = harness({ trusted: true });
+  await h.fire("session_start");
+  const file = join(h.dir, "idea.md");
+  const result = (toolName: string, path: string, isError = false) =>
+    h.fire("tool_result", { toolName, input: { path }, content: [], isError });
+  await h.write(file, "fact");
+  assert.deepEqual(h.notes, []);
+
+  h.ctx.ui.select = async (_t: string, options: string[]) => options[3];
+  await h.commands.memory.handler("", h.ctx);
+  assert.deepEqual(JSON.parse(readFileSync(join(h.cwd, ".pi", "pi-memory-forge.json"), "utf8")), { notify: true });
+  h.notes.length = 0;
+  await h.prompt();
+  await result("read", `@${file}`);
+  await h.write(file, "updated fact");
+  await result("edit", file);
+  await h.write(join(h.dir, "MEMORY.md"), "- [Idea](idea.md) — updated fact");
+  await result("read", join(h.dir, "MEMORY.md"));
+  await result("write", join(h.cwd, "elsewhere.md"));
+  await result("read", join(h.dir, "nested", "idea.md"));
+  await result("edit", file, true);
+  await h.fire("tool_result", { toolName: "bash", input: { command: "echo MEMORY.md" }, content: [], isError: false });
+  h.ctx.hasUI = false;
+  await result("read", file);
+  assert.deepEqual(h.notes, [
+    "Read from memory: idea.md", "Wrote memory: idea.md", "Edited memory: idea.md", "Updated memory index",
+  ]);
+
+  h.ctx.hasUI = true;
+  await h.commands.memory.handler("", h.ctx);
+  assert.deepEqual(JSON.parse(readFileSync(join(h.cwd, ".pi", "pi-memory-forge.json"), "utf8")), { notify: false });
+  h.notes.length = 0;
+  await h.prompt();
+  await result("read", file);
+  assert.deepEqual(h.notes, []);
 });
 
 test("/memory cannot enable memory while the env var forces it off", async () => {

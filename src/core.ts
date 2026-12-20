@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -9,6 +9,7 @@ export const INDEX_FILE = "MEMORY.md";
 
 export interface Settings {
   enabled: boolean;
+  notify: boolean;
   memoryDir?: string; // absolute base replacing `<agentDir>/projects`
 }
 
@@ -81,12 +82,52 @@ export function truncateIndex(text: string): string {
   return `${kept.join("\n")}\n\n(MEMORY.md truncated to its first ${MAX_LINES} lines / 25 KB: ${left} line(s) left out. Shorten the index.)`;
 }
 
+export interface IndexSnapshot { stamp?: string; text: string; prompt: string }
+
+/** Missing is empty; other read errors are handled by the caller. */
+export function readIndex(dir: string, previous?: IndexSnapshot): IndexSnapshot {
+  const file = join(dir, INDEX_FILE);
+  try {
+    const stat = lstatSync(file);
+    if (!stat.isFile()) throw new Error("not a regular file");
+    const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    if (previous?.stamp === stamp) return previous;
+    const text = readFileSync(file, "utf8");
+    return { stamp, text, prompt: truncateIndex(text) };
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    return { text: "", prompt: "(empty)" };
+  }
+}
+
 /** Warning appended to a write/edit result that left MEMORY.md over the limit; undefined under it. */
 export function sizeWarning(text: string): string | undefined {
   const all = lines(text);
   const bytes = Buffer.byteLength(all.join("\n"));
   if (all.length <= MAX_LINES && bytes <= MAX_BYTES) return undefined;
-  return `Warning: MEMORY.md is now ${all.length} lines / ${(bytes / 1024).toFixed(1)} KB, over the limit of ${MAX_LINES} lines / 25 KB. Only the first ${MAX_LINES} lines (25 KB) are loaded at the next session: shorten the index now (merge related entries, shorten hooks, delete stale ones) so nothing past the limit is lost.`;
+  return `Warning: MEMORY.md is now ${all.length} lines / ${(bytes / 1024).toFixed(1)} KB, over the limit of ${MAX_LINES} lines / 25 KB. Only the first ${MAX_LINES} lines (25 KB) are loaded at the start of the next run: shorten the index now (merge related entries, shorten hooks, delete stale ones) so nothing past the limit is lost.`;
+}
+
+/** Check the index's one-line Markdown entries, without opening their targets. */
+export function indexWarnings(text: string, files: readonly string[]): string[] {
+  const warnings: string[] = [];
+  const available = new Set(files);
+  const linked = new Set<string>();
+  const size = sizeWarning(text);
+  if (size) warnings.push(size);
+  for (const line of lines(text)) {
+    const target = /^-\s+\[[^\]]+\]\(([^)]+)\)(?:\s|$)/.exec(line)?.[1];
+    if (!target) continue;
+    if (!/^[^/\\]+\.md$/.test(target) || target === INDEX_FILE) {
+      warnings.push(`Unsupported index target: ${target}`);
+      continue;
+    }
+    if (linked.has(target)) warnings.push(`Duplicate index entry: ${target}`);
+    else if (!available.has(target)) warnings.push(`Missing memory file: ${target}`);
+    linked.add(target);
+  }
+  for (const file of files) if (!linked.has(file)) warnings.push(`Not indexed: ${file}`);
+  return warnings;
 }
 
 function readJson(file: string | undefined, warnings: string[]): Record<string, unknown> {
@@ -109,6 +150,7 @@ export function loadSettings(global: string, project: string | undefined, env: R
   const flag = (v: unknown) => (typeof v === "boolean" ? v : undefined);
   const settings: Settings = {
     enabled: env.PI_MEMORY_FORGE_DISABLE === "1" ? false : (flag(p.enabled) ?? flag(g.enabled) ?? true),
+    notify: flag(p.notify) ?? flag(g.notify) ?? false,
     // global file only: a project must never redirect where memories are read from
     memoryDir: typeof g.memoryDir === "string" && g.memoryDir ? resolvePath(g.memoryDir, agentDir) : undefined,
   };
@@ -127,8 +169,9 @@ export interface Memory { file: string; name: string; type: string; description:
 /** The memory files of a directory with their frontmatter fields; MEMORY.md excluded. */
 export function listMemories(dir: string): Memory[] {
   if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((f) => f.endsWith(".md") && f !== INDEX_FILE)
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".md") && entry.name !== INDEX_FILE)
+    .map((entry) => entry.name)
     .sort()
     .map((file) => {
       const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(readFileSync(join(dir, file), "utf8"))?.[1] ?? "";

@@ -1,16 +1,17 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { INDEX_FILE, listMemories, loadSettings, memoryDir, projectRoot, resolvePath, type Settings, sizeWarning, truncateIndex, withSetting } from "./core.ts";
+import { INDEX_FILE, type IndexSnapshot, indexWarnings, listMemories, loadSettings, memoryDir, projectRoot, readIndex, resolvePath, type Settings, sizeWarning, withSetting } from "./core.ts";
 import { memorySection } from "./prompts.ts";
 
 const SECTION = "memory"; // pi renders it as <memory>…</memory>
 
 export default function memoryForge(pi: ExtensionAPI) {
-  let enabled = false;
-  let dir: string | undefined; // this session's memory directory, once created
-  let index: string | undefined; // MEMORY.md snapshot, frozen for the session
-  let failed = false; // directory not creatable: inject nothing for this session
+  let active: Settings | undefined;
+  let root: string | undefined;
+  let dir: string | undefined;
+  let index: IndexSnapshot | undefined;
+  let failed = false; // directory not creatable: inject nothing until the directory changes or the session reloads
   const warned = new Set<string>();
 
   const notify = (ctx: ExtensionContext, msg: string, level: "info" | "warning" = "info") =>
@@ -26,31 +27,48 @@ export default function memoryForge(pi: ExtensionAPI) {
     const agentDir = getAgentDir();
     const { settings, warnings } = loadSettings(join(agentDir, "pi-memory-forge.json"), ctx.isProjectTrusted() ? projectFile(ctx) : undefined, process.env, agentDir);
     warnings.forEach((w) => warn(ctx, w));
-    enabled = settings.enabled;
     return settings;
   }
 
-  /** Creates the memory directory and takes the index snapshot. */
-  function load(ctx: ExtensionContext, s: Settings) {
-    const d = memoryDir(getAgentDir(), projectRoot(ctx.cwd), s.memoryDir);
+  const directory = (ctx: ExtensionContext, s: Settings) =>
+    memoryDir(getAgentDir(), (root ??= projectRoot(ctx.cwd)), s.memoryDir);
+
+  function loadIndex(ctx: ExtensionContext, d: string, previous?: IndexSnapshot) {
     try {
-      mkdirSync(d, { recursive: true });
+      return readIndex(d, previous);
     } catch (e) {
-      failed = true;
-      dir = index = undefined;
-      return warn(ctx, `pi-memory-forge: cannot create ${d}: ${(e as Error).message}. Memory is off for this session.`);
+      warn(ctx, `pi-memory-forge: cannot read ${join(d, INDEX_FILE)}: ${(e as Error).message}`);
+      return undefined;
     }
-    dir = d;
-    const file = join(d, INDEX_FILE);
-    index = truncateIndex(existsSync(file) ? readFileSync(file, "utf8") : "");
+  }
+
+  function refresh(ctx: ExtensionContext) {
+    active = settings(ctx);
+    if (!active.enabled) {
+      index = undefined;
+      return;
+    }
+    const d = directory(ctx, active);
+    if (dir !== d) {
+      dir = d;
+      index = undefined;
+      failed = false;
+      try {
+        mkdirSync(d, { recursive: true });
+      } catch (e) {
+        failed = true;
+        warn(ctx, `pi-memory-forge: cannot create ${d}: ${(e as Error).message}. Memory is off for this session.`);
+      }
+    }
+    if (!failed) index = loadIndex(ctx, d, index);
   }
 
   function start(ctx: ExtensionContext) {
-    dir = index = undefined;
+    root = dir = undefined;
+    index = undefined;
     failed = false;
     warned.clear();
-    const s = settings(ctx);
-    if (s.enabled) load(ctx, s);
+    refresh(ctx);
   }
 
   pi.on("session_start", (_e, ctx) => start(ctx));
@@ -60,61 +78,86 @@ export default function memoryForge(pi: ExtensionAPI) {
 
   pi.on("before_agent_start", (event, ctx) => {
     const sections = event.systemPromptOptions.sections;
-    const s = settings(ctx);
-    if (s.enabled && !dir && !failed) load(ctx, s); // enabled mid-session with /memory
-    if (s.enabled && dir && index !== undefined) sections[SECTION] = memorySection(dir, index);
+    refresh(ctx);
+    if (dir && index) sections[SECTION] = memorySection(dir, index.prompt);
     else delete sections[SECTION];
   });
 
   pi.on("tool_result", (event, ctx) => {
-    if (!enabled || !dir || event.isError) return;
-    const file = join(dir, INDEX_FILE);
+    if (!active?.enabled || !dir || failed || event.isError) return;
     const { path, command } = event.input as { path?: unknown; command?: unknown };
-    const touched =
-      ((event.toolName === "write" || event.toolName === "edit") && typeof path === "string" && resolvePath(path, ctx.cwd) === file) ||
-      // a shell command naming the index may have appended to it (e.g. `echo … >> MEMORY.md`)
-      (event.toolName === "bash" && typeof command === "string" && command.includes(INDEX_FILE));
-    if (!touched || !existsSync(file)) return;
-    const warning = sizeWarning(readFileSync(file, "utf8"));
+    const resolved = typeof path === "string" ? resolvePath(path, ctx.cwd) : undefined;
+    const file = resolved && dirname(resolved) === dir ? basename(resolved) : undefined;
+    const write = event.toolName === "write" || event.toolName === "edit";
+    if (active.notify && ctx.hasUI && file?.endsWith(".md")) {
+      if (file === INDEX_FILE) {
+        if (write) ctx.ui.notify("Updated memory index", "info");
+      } else if (event.toolName === "read") {
+        ctx.ui.notify(`Read from memory: ${file}`, "info");
+      } else if (write) {
+        ctx.ui.notify(`${event.toolName === "edit" ? "Edited" : "Wrote"} memory: ${file}`, "info");
+      }
+    }
+
+    // Shell commands naming the index get the size check, but not notifications.
+    const bashMayTouchIndex = event.toolName === "bash" && typeof command === "string" && command.includes(INDEX_FILE);
+    if (!(write && file === INDEX_FILE) && !bashMayTouchIndex) return;
+    const snapshot = loadIndex(ctx, dir, index);
+    const warning = snapshot && sizeWarning(snapshot.text);
     if (warning) return { content: [...event.content, { type: "text", text: warning }] };
   });
 
-  async function toggle(ctx: ExtensionContext) {
-    if (process.env.PI_MEMORY_FORGE_DISABLE === "1") return notify(ctx, "PI_MEMORY_FORGE_DISABLE=1 keeps memory off whatever the settings say: unset it first.", "warning");
-    if (!ctx.isProjectTrusted()) return notify(ctx, "This project is not trusted: its .pi/pi-memory-forge.json is ignored. Trust it first, or set enabled in the global file.", "warning");
+  function toggle(ctx: ExtensionContext, key: "enabled" | "notify", value: boolean) {
+    if (key === "enabled" && process.env.PI_MEMORY_FORGE_DISABLE === "1") return notify(ctx, "PI_MEMORY_FORGE_DISABLE=1 keeps memory off whatever the settings say: unset it first.", "warning");
+    if (!ctx.isProjectTrusted()) return notify(ctx, `This project is not trusted: its .pi/pi-memory-forge.json is ignored. Trust it first, or set ${key} in the global file.`, "warning");
     const file = projectFile(ctx);
     try {
-      const text = withSetting(existsSync(file) ? readFileSync(file, "utf8") : undefined, "enabled", !enabled);
+      const text = withSetting(existsSync(file) ? readFileSync(file, "utf8") : undefined, key, value);
       mkdirSync(join(ctx.cwd, ".pi"), { recursive: true });
       writeFileSync(file, text);
     } catch (e) {
       return notify(ctx, `pi-memory-forge: cannot update ${file}: ${(e as Error).message}`, "warning");
     }
-    enabled = !enabled;
-    notify(ctx, `Memory ${enabled ? "enabled" : "disabled"} for this project from the next turn.`);
+    const label = key === "notify" ? "Memory notifications" : "Memory";
+    notify(ctx, `${label} ${value ? "enabled" : "disabled"} for this project from the next run.`);
   }
 
   pi.registerCommand("memory", {
-    description: "Show this project's memories; open the folder, show MEMORY.md, enable or disable",
+    description: "Show this project's memories, check the index, or change memory settings",
     handler: async (_args, ctx) => {
       const s = settings(ctx);
-      const d = dir ?? memoryDir(getAgentDir(), projectRoot(ctx.cwd), s.memoryDir);
-      const mems = listMemories(d);
+      const d = directory(ctx, s);
+      const snapshot = loadIndex(ctx, d);
+      let records: string[];
+      let checks: string[] = [];
+      try {
+        const mems = listMemories(d);
+        records = mems.map((m) => `- ${m.name} [${m.type}] — ${m.description}`);
+        if (snapshot) checks = indexWarnings(snapshot.text, mems.map((m) => m.file));
+        else checks = ["Index unreadable; skipped consistency checks."];
+      } catch (e) {
+        records = [`Cannot list memories: ${(e as Error).message}`];
+      }
       const summary = [
-        `Memory ${s.enabled ? "on" : "off"} — ${d}`,
-        ...(mems.length ? mems.map((m) => `- ${m.name} [${m.type}] — ${m.description}`) : ["(no memory yet)"]),
+        `Memory ${s.enabled ? "on" : "off"}; notifications ${s.notify ? "on" : "off"} — ${d}`,
+        ...(records.length ? records : ["(no memory yet)"]),
+        ...(checks.length ? ["Index checks:", ...checks.map((check) => `- ${check}`)] : []),
       ].join("\n");
       if (!ctx.hasUI) return console.log(summary);
-      const actions = ["Open folder", "Show MEMORY.md", `${enabled ? "Disable" : "Enable"} for this project`];
+      const actions = [
+        "Open folder", "Show MEMORY.md", `${s.enabled ? "Disable" : "Enable"} for this project`,
+        `Turn memory notifications ${s.notify ? "off" : "on"}`,
+      ];
       const pick = await ctx.ui.select(summary, actions);
       if (pick === actions[0]) {
         const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open";
         if (!existsSync(d)) return notify(ctx, `${d} does not exist yet.`, "warning");
         await pi.exec(opener, [d]).catch(() => notify(ctx, d));
       } else if (pick === actions[1]) {
-        const file = join(d, INDEX_FILE);
-        notify(ctx, existsSync(file) ? readFileSync(file, "utf8") || "(empty)" : "(empty)");
-      } else if (pick === actions[2]) await toggle(ctx);
+        const latest = loadIndex(ctx, d);
+        if (latest) notify(ctx, latest.text || "(empty)");
+      } else if (pick === actions[2]) toggle(ctx, "enabled", !s.enabled);
+      else if (pick === actions[3]) toggle(ctx, "notify", !s.notify);
     },
   });
 }

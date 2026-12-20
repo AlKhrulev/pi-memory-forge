@@ -20,20 +20,23 @@ Restart pi or run `/reload` to activate.
 
 ## Use
 
-The agent saves corrections and preferences on its own; say "remember that…" to be sure. How often it saves unprompted depends on the model. From the next session on, it starts with the index in context.
+The agent is prompted to save durable corrections and preferences on its own. Say "remember that…" to ask explicitly, and use `/memory` to verify what was saved. The next agent run starts with the latest index.
 
 | Command | What it does |
 |---|---|
-| `/memory` | List the stored memories (name, type, description) and the folder path, then offer *Open folder*, *Show MEMORY.md*, *Disable / Enable for this project* |
+| `/memory` | List records and flag missing files, duplicate index entries, unindexed records, or an overlong index. Open the folder, view `MEMORY.md`, or toggle memory and notifications for a trusted project. Checks never rewrite files. |
+
+Turn on **memory notifications** to see successful record reads, writes, and edits, and index updates in Pi. Notifications show filenames, not contents. A read means Pi fetched the record, not that the model used it. Automatic index loading and shell commands don't trigger these notifications.
 
 ### How it works
 
 - **Where:** `~/.pi/agent/projects/<project-slug>/memory/`. The slug is the project root with every non-alphanumeric character replaced by `-`. Inside git, the root is the main worktree, so sub-folders and linked worktrees share one memory; a submodule gets its own.
 - **What a memory is:** one file per fact, with a `name`, a `description` and a type (`user`, `feedback`, `project`, `reference`) in its frontmatter, plus a one-line entry in `MEMORY.md`.
-- **What is injected:** `MEMORY.md` only, as a `<memory>` section, read once per session and again after `/tree` navigation and after compaction. Only its first 200 lines or 25 KB are injected.
-- **Index lines carry the fact.** Memory files are never injected: the agent reads them when relevant, and seldom does. So the prompt asks for index lines that state the fact itself (`- [Indentation](indent.md) — tabs, never spaces`), not its topic.
+- **What is injected:** `MEMORY.md` only, as a `<memory>` section. Before each agent run, the extension checks whether the file changed and reloads it if needed, including after external edits. Only its first 200 lines or 25 KiB of index text are injected. An unreadable index produces a warning and is not injected.
+- **Index lines carry the fact.** The agent checks the index and decides whether it needs to read a detail file. Write hooks that state the fact itself (`- [Indentation](indent.md) — tabs, never spaces`), not just the topic.
 - **Size warning:** when a `write`/`edit` (or a `bash` command naming `MEMORY.md`) leaves `MEMORY.md` over the limit, the tool result tells the agent to shorten it.
-- **Not saved:** what the repo already records (code, git history, `AGENTS.md`), what only matters to the current conversation, and what an MCP server or other external tool returned (only a pointer to it, and what you decided about it).
+- **Privacy:** memory is local plaintext. The index is sent to the model provider, and detail files enter model context when the agent reads them. The agent is told not to save credentials, secrets, or sensitive personal data; this isn't a content filter.
+- **Also discouraged:** saving what the repo already records (code, git history, `AGENTS.md`), what only matters to the current conversation, or raw output from an external tool (save only a pointer and what you decided about it).
 
 ## Settings
 
@@ -42,6 +45,7 @@ Global: `~/.pi/agent/pi-memory-forge.json`. Per project (trusted projects only):
 ```json
 {
   "enabled": true,
+  "notify": false,
   "memoryDir": "~/my-memories"
 }
 ```
@@ -49,6 +53,7 @@ Global: `~/.pi/agent/pi-memory-forge.json`. Per project (trusted projects only):
 | Key | Meaning |
 |---|---|
 | `enabled` | Turn memory on or off. Default `true`. `/memory` toggles it in the project file |
+| `notify` | Show memory file activity in interactive Pi. Default `false`. `/memory` toggles it in the project file; no activity notifications while memory is off |
 | `memoryDir` | Replaces `~/.pi/agent/projects` as the base directory; the `<project-slug>/memory/` part is kept. **Global file only:** a project file cannot redirect memory |
 
 `PI_MEMORY_FORGE_DISABLE=1` turns the extension off whatever the settings say; `/memory` cannot re-enable it while it is set. An unreadable settings file is ignored with a warning.
@@ -67,7 +72,8 @@ The behaviour is specified in [specifications.md](specifications.md).
 
 - **Moving or renaming a repository gives it a new slug, so a new empty memory.** Nothing is migrated: move the old `memory/` folder by hand.
 - **Two pi sessions on the same project share the same files;** the last write wins.
-- **No automatic recall:** unlike Claude Code, memory files are not injected when relevant. The index line has to be enough.
+- **No automatic detail retrieval:** the model chooses which records to read. Save and recall decisions still depend on the model.
+- **Project slugs can collide:** paths that differ only by characters translated to hyphens can share a memory folder.
 - **No global memory:** global instructions stay in `~/.pi/agent/AGENTS.md`.
 
 ## Changelog

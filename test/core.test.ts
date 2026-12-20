@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { listMemories, loadSettings, MAX_BYTES, memoryDir, projectRoot, resolvePath, sizeWarning, slug, truncateIndex } from "../src/core.ts";
+import { indexWarnings, listMemories, loadSettings, MAX_BYTES, memoryDir, projectRoot, readIndex, resolvePath, sizeWarning, slug, truncateIndex } from "../src/core.ts";
 
 const tmp = (p = "mem-") => realpathSync(mkdtempSync(join(tmpdir(), p)));
 const nLines = (n: number) => Array.from({ length: n }, (_, i) => `- [m${i}](m${i}.md) — hook`).join("\n") + "\n";
@@ -87,6 +87,32 @@ test("size check: over the limit warns, under the limit does not", () => {
   assert.match(sizeWarning("x".repeat(MAX_BYTES + 1))!, /over the limit/);
 });
 
+test("readIndex reuses an unchanged snapshot and picks up changed content", () => {
+  const d = tmp();
+  const file = join(d, "MEMORY.md");
+  assert.equal(readIndex(d).prompt, "(empty)");
+  writeFileSync(file, "first");
+  const first = readIndex(d);
+  assert.equal(readIndex(d, first), first);
+  writeFileSync(file, "second entry");
+  assert.equal(readIndex(d, first).prompt, "second entry");
+});
+
+test("index checks flag missing, duplicate, unsupported and unindexed entries", () => {
+  assert.deepEqual(indexWarnings([
+    "- [Live](live.md) — fact",
+    "- [Repeat](live.md) — fact",
+    "- [Missing](gone.md) — fact",
+    "- [Outside](../outside.md) — fact",
+  ].join("\n"), ["live.md", "orphan.md"]), [
+    "Duplicate index entry: live.md",
+    "Missing memory file: gone.md",
+    "Unsupported index target: ../outside.md",
+    "Not indexed: orphan.md",
+  ]);
+  assert.match(indexWarnings(nLines(201), [])[0], /over the limit/);
+});
+
 test("tool paths resolve like pi: @ prefix, ~/ and relative to cwd", () => {
   assert.equal(resolvePath("@m/MEMORY.md", "/c"), join("/c", "m", "MEMORY.md"));
   assert.equal(resolvePath("~/x.md", "/c"), join(homedir(), "x.md"));
@@ -98,18 +124,19 @@ test("settings: absent file, invalid JSON, project memoryDir ignored, env var wi
   const d = tmp();
   const g = join(d, "g.json");
   const p = join(d, "p.json");
-  assert.deepEqual(loadSettings(g, p, {}, d), { settings: { enabled: true, memoryDir: undefined }, warnings: [] });
+  assert.deepEqual(loadSettings(g, p, {}, d), { settings: { enabled: true, notify: false, memoryDir: undefined }, warnings: [] });
 
   writeFileSync(g, "{nope");
   const bad = loadSettings(g, undefined, {}, d);
   assert.equal(bad.settings.enabled, true);
   assert.equal(bad.warnings.length, 1);
 
-  writeFileSync(g, JSON.stringify({ memoryDir: "~/mem" }));
-  writeFileSync(p, JSON.stringify({ memoryDir: "/evil", enabled: false }));
-  assert.deepEqual(loadSettings(g, p, {}, d).settings, { enabled: false, memoryDir: join(homedir(), "mem") });
+  writeFileSync(g, JSON.stringify({ memoryDir: "~/mem", notify: true }));
+  writeFileSync(p, JSON.stringify({ memoryDir: "/other", enabled: false, notify: false }));
+  assert.deepEqual(loadSettings(g, p, {}, d).settings, { enabled: false, notify: false, memoryDir: join(homedir(), "mem") });
   // untrusted project: its file is not read at all
   assert.equal(loadSettings(g, undefined, {}, d).settings.enabled, true);
+  assert.equal(loadSettings(g, undefined, {}, d).settings.notify, true);
 
   writeFileSync(g, JSON.stringify({ enabled: true }));
   assert.equal(loadSettings(g, undefined, { PI_MEMORY_FORGE_DISABLE: "1" }, d).settings.enabled, false);
